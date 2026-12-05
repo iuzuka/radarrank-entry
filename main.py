@@ -87,10 +87,13 @@ def pick_count(drift: float) -> int:
         return 10
     if drift >= 1.00:
         return 8
-    return 4
+    return 3
 
 
 def rank(games: list) -> list:
+    if all(len(game.get("daily_visits") or []) < 14 for game in games):
+        return []
+
     drift = compute_drift(games)
     if drift < 0.92:
         return []
