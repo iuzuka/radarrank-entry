@@ -8,6 +8,7 @@ Python 3.13 standard library only.
 
 import json
 import sys
+from pathlib import Path
 from statistics import median
 
 
@@ -105,12 +106,22 @@ def rank(games: list) -> list:
     return [game_id for _score, game_id in scored[: pick_count(drift)]]
 
 
+def resolve_case_id() -> str | None:
+    """Use the argv case id, else the single /input/*.in file's basename."""
+    if len(sys.argv) >= 2:
+        return sys.argv[1]
+    inputs = sorted(Path("/input").glob("*.in"))
+    if len(inputs) != 1:
+        return None
+    return inputs[0].stem
+
+
 def main() -> int:
-    if len(sys.argv) < 2:
-        print("usage: main.py <case-id>", file=sys.stderr)
+    case_id = resolve_case_id()
+    if case_id is None:
+        print("usage: main.py <case-id> (or exactly one /input/*.in)", file=sys.stderr)
         return 2
 
-    case_id = sys.argv[1]
     data = load_case(case_id)
     ranked = rank(data.get("games") or [])
 
