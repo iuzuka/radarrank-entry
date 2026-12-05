@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Rank growing games from a snapshot of daily visit history.
+"""Rank fast-growing games from a 14-day visit snapshot.
 
-Usage: python3 main.py <case-id>
-Reads /input/<case>.in and writes /output/<case>.out.
-Python 3.13 standard library only.
+Reads the single /input/*.in JSON object and writes /output/<case>.out as
+compact one-line JSON: {"ranked":["g123",...]} plus a newline.
+Python 3.13, standard library only. Takes no command-line arguments.
 """
 
 import json
@@ -11,21 +11,34 @@ import sys
 from pathlib import Path
 from statistics import median
 
+INPUT_DIR = Path("/input")
+OUTPUT_DIR = Path("/output")
 
-def load_case(case_id: str) -> dict:
-    with open(f"/input/{case_id}.in", "r", encoding="utf-8") as fh:
+ELIGIBLE_VISITS = 25000
+
+
+def find_case() -> Path:
+    """Return the single /input/*.in file, failing loudly if there is not exactly one."""
+    cases = sorted(INPUT_DIR.glob("*.in"))
+    if len(cases) != 1:
+        raise SystemExit(f"expected exactly one {INPUT_DIR}/*.in file, found {len(cases)}")
+    return cases[0]
+
+
+def load_snapshot(path: Path) -> dict:
+    with open(path, "r", encoding="utf-8") as fh:
         return json.load(fh)
 
 
-def trailing_sum(values: list, start: int, end: int) -> int:
-    """Sum of values[start:end], treating missing history as zero."""
-    return sum(values[start:end])
+def daily_visits(game: dict) -> list:
+    return game.get("daily_visits") or []
 
 
 def compute_drift(games: list) -> float:
+    """Median growth ratio between the two trailing 7-day windows, default 1.0."""
     ratios = []
     for game in games:
-        dv = game.get("daily_visits") or []
+        dv = daily_visits(game)
         if len(dv) < 14:
             continue
         recent = sum(dv[-7:])
@@ -37,10 +50,8 @@ def compute_drift(games: list) -> float:
     return median(ratios)
 
 
-def candidate_metrics(game: dict) -> tuple | None:
-    dv = game.get("daily_visits") or []
-    if len(dv) < 14:
-        return None
+def growth_metrics(dv: list) -> tuple:
+    """Return (g7, g5, rate); history shorter than the window counts missing days as zero."""
     recent = sum(dv[-7:])
     prior = sum(dv[-14:-7])
     mid_recent = sum(dv[-5:])
@@ -51,31 +62,28 @@ def candidate_metrics(game: dict) -> tuple | None:
     return g7, g5, rate
 
 
-def is_candidate(game: dict, metrics: tuple | None) -> bool:
-    if game.get("visits", 0) >= 25000:
+def is_candidate(game: dict, g7: float, g5: float, rate: float) -> bool:
+    if game.get("visits", 0) >= ELIGIBLE_VISITS:
         return False
 
-    if metrics is not None:
-        g7, g5, rate = metrics
-        if 1.5 <= g5 <= 6.5 and 1.6 <= g7 <= 5.0 and rate >= 100:
-            return True
-        if 1.15 <= g7 <= 1.6 and g5 >= 1.1 and rate >= 60:
-            return True
+    if 1.5 <= g5 <= 6.5 and 1.6 <= g7 <= 5.0 and rate >= 100:
+        return True
 
-    dv = game.get("daily_visits") or []
-    if dv and game.get("days_since_release", 10**9) <= 5 and 190 <= dv[-1] <= 1500:
+    dv = daily_visits(game)
+    if game.get("days_since_release", 10**9) <= 5 and dv and 190 <= dv[-1] <= 1500:
+        return True
+
+    if 1.15 <= g7 <= 1.6 and g5 >= 1.1 and rate >= 60:
         return True
 
     return False
 
 
-def strength(game: dict, metrics: tuple) -> float:
-    _g7, g5, rate = metrics
-    g7 = _g7
+def strength(game: dict, g7: float, g5: float, rate: float) -> float:
     visits = game.get("visits", 0)
     fav = game.get("favorites", 0) / max(visits, 1)
     stick = (
-        1
+        1.0
         + 2.0 * min(fav, 0.06) / 0.06
         + 0.2 * max(game.get("avg_session_min", 0.0) - 12, 0) / 12
     )
@@ -91,7 +99,8 @@ def pick_count(drift: float) -> int:
 
 
 def rank(games: list) -> list:
-    if all(len(game.get("daily_visits") or []) < 14 for game in games):
+    # No usable history at all: nothing to forecast.
+    if all(len(daily_visits(game)) < 14 for game in games):
         return []
 
     drift = compute_drift(games)
@@ -100,36 +109,25 @@ def rank(games: list) -> list:
 
     scored = []
     for game in games:
-        metrics = candidate_metrics(game)
-        if not is_candidate(game, metrics):
+        g7, g5, rate = growth_metrics(daily_visits(game))
+        if not is_candidate(game, g7, g5, rate):
             continue
-        scored.append((strength(game, metrics), str(game.get("id", ""))))
+        scored.append((strength(game, g7, g5, rate), str(game.get("id", ""))))
 
     scored.sort(key=lambda item: (-item[0], item[1]))
     return [game_id for _score, game_id in scored[: pick_count(drift)]]
 
 
-def resolve_case_id() -> str | None:
-    """Use the argv case id, else the single /input/*.in file's basename."""
-    if len(sys.argv) >= 2:
-        return sys.argv[1]
-    inputs = sorted(Path("/input").glob("*.in"))
-    if len(inputs) != 1:
-        return None
-    return inputs[0].stem
-
-
 def main() -> int:
-    case_id = resolve_case_id()
-    if case_id is None:
-        print("usage: main.py <case-id> (or exactly one /input/*.in)", file=sys.stderr)
-        return 2
+    case_path = find_case()
+    snapshot = load_snapshot(case_path)
+    ranked = rank(snapshot.get("games") or [])
 
-    data = load_case(case_id)
-    ranked = rank(data.get("games") or [])
-
-    with open(f"/output/{case_id}.out", "w", encoding="utf-8") as fh:
-        fh.write(json.dumps({"ranked": ranked}, separators=(",", ":")) + "\n")
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    out_path = OUTPUT_DIR / f"{case_path.stem}.out"
+    payload = json.dumps({"ranked": ranked}, separators=(",", ":")) + "\n"
+    with open(out_path, "w", encoding="utf-8") as fh:
+        fh.write(payload)
 
     return 0
 
